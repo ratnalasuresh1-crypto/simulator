@@ -3,7 +3,18 @@ gui_simulator.py  -  SPC Firmware Simulator  (Professional HMI GUI)
 Target hardware: STM32F407VGT6  |  SRS v1.0  |  May 2026
 
 Run:   python gui_simulator.py
-Needs: pip install PyQt5
+Needs: pip install PyQt5 pyserial
+
+Modes
+-----
+  SIM  mode  -  runs the firmware logic entirely in software (spc_core.py).
+                No hardware needed. Geofence, state machine, watchdog all simulated.
+
+  HW   mode  -  connects to a real STM32F407 via a USB-UART adapter or
+                ST-LINK Virtual COM Port.
+                Commands typed in the FC Console are sent as real NMEA packets.
+                Responses from the MCU are parsed and update the status panels.
+                Use this for live hardware debugging without a separate terminal.
 """
 
 import sys
@@ -13,10 +24,12 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QSplitter, QGroupBox,
     QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
     QTextEdit, QLineEdit, QSlider, QFrame, QScrollBar, QStatusBar,
-    QSizePolicy, QSpacerItem,
+    QSizePolicy, QSpacerItem, QComboBox,
 )
 from PyQt5.QtCore  import Qt, QTimer, pyqtSignal, pyqtSlot, QObject
 from PyQt5.QtGui   import QPainter, QColor, QBrush, QPen, QRadialGradient, QPalette, QFont
+
+from serial_bridge import SerialBridge, HardwareStateTracker, list_ports, PYSERIAL_OK
 
 from spc_core import (
     SPCCore,
@@ -802,13 +815,27 @@ class MainWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
+
+        # ── Simulator engine (SIM mode) ───────────────────────────────────────
         self._spc = SPCCore()
         self._log_signal.connect(self._do_append_log)
         self._spc.on_log = lambda msg, lvl: self._log_signal.emit(msg, lvl)
-        self._spc.on_tx  = None   # TX is visible through on_log
+        self._spc.on_tx  = None
+
+        # ── Hardware bridge (HW mode) ─────────────────────────────────────────
+        self._bridge  = SerialBridge()
+        self._hw_snap = HardwareStateTracker()
+
+        self._bridge.on_log        = lambda m, l: self._log_signal.emit(m, l)
+        self._bridge.on_packet     = self._on_hw_packet
+        self._bridge.on_connect    = self._on_hw_connect
+        self._bridge.on_disconnect = self._on_hw_disconnect
+
+        # ── Mode flag: "SIM" or "HW" ──────────────────────────────────────────
+        self._mode = "SIM"
 
         self.setWindowTitle("SPC Firmware Simulator  |  STM32F407VGT6  |  SRS v1.0")
-        self.resize(1440, 880)
+        self.resize(1440, 900)
         self.setMinimumSize(1200, 720)
         self.setStyleSheet(QSS)
 
@@ -825,6 +852,7 @@ class MainWindow(QMainWindow):
         root.setSpacing(0)
 
         root.addWidget(self._build_header())
+        root.addWidget(self._build_connection_bar())
         root.addWidget(self._build_body(), stretch=1)
         self._build_statusbar()
 
@@ -867,13 +895,211 @@ class MainWindow(QMainWindow):
         conn_lbl = QLabel("SIMULATOR ONLINE")
         conn_lbl.setStyleSheet(f"color:{C_GREEN}; font-size:11px; font-weight:bold;")
 
+        help_btn = QPushButton("?  HELP")
+        help_btn.setFixedSize(76, 30)
+        help_btn.setStyleSheet(
+            f"QPushButton {{ background:{BG_INPUT}; color:{C_CYAN}; border:1px solid {C_CYAN};"
+            f"border-radius:5px; font-size:12px; font-weight:bold; }}"
+            f"QPushButton:hover {{ background:#0a2a3a; }}"
+        )
+        help_btn.clicked.connect(self._show_tutorial)
+
         h.addWidget(self._hdr_state)
         h.addSpacing(18)
         h.addWidget(conn_led)
         h.addWidget(conn_lbl)
+        h.addSpacing(12)
+        h.addWidget(help_btn)
         h.addSpacing(4)
 
         return bar
+
+    def _build_connection_bar(self) -> QWidget:
+        """
+        Second toolbar row below the header.
+        Left side  : mode toggle (SIM / HW)
+        Right side : COM port selector, baud rate, scan & connect buttons
+        """
+        bar = QWidget()
+        bar.setFixedHeight(46)
+        bar.setStyleSheet(
+            f"background:{BG_CARD}; border-bottom:1px solid {BORDER};"
+        )
+        h = QHBoxLayout(bar)
+        h.setContentsMargins(16, 0, 16, 0)
+        h.setSpacing(10)
+
+        # ── Mode toggle ───────────────────────────────────────────────────────
+        mode_lbl = QLabel("MODE:")
+        mode_lbl.setStyleSheet(f"color:{C_DIM}; font-size:11px; font-weight:bold; letter-spacing:1px;")
+        h.addWidget(mode_lbl)
+
+        self._btn_sim = QPushButton("  SIMULATOR  ")
+        self._btn_hw  = QPushButton("  HARDWARE   ")
+        for btn in (self._btn_sim, self._btn_hw):
+            btn.setFixedHeight(28)
+            btn.setStyleSheet(
+                f"QPushButton {{ background:{BG_INPUT}; color:{C_DIM}; border:1px solid {BORDER};"
+                f"border-radius:4px; font-size:11px; font-weight:bold; padding:2px 10px; }}"
+                f"QPushButton:hover {{ border-color:{C_CYAN}; color:{C_TEXT}; }}"
+            )
+        self._btn_sim.clicked.connect(lambda: self._set_mode("SIM"))
+        self._btn_hw.clicked.connect( lambda: self._set_mode("HW"))
+        h.addWidget(self._btn_sim)
+        h.addWidget(self._btn_hw)
+        self._apply_mode_style()
+
+        # ── Separator ─────────────────────────────────────────────────────────
+        sep = QFrame()
+        sep.setFrameShape(QFrame.VLine)
+        sep.setStyleSheet(f"color:{BORDER};")
+        sep.setFixedWidth(2)
+        h.addWidget(sep)
+
+        # ── Port selector ─────────────────────────────────────────────────────
+        port_lbl = QLabel("PORT:")
+        port_lbl.setStyleSheet(f"color:{C_DIM}; font-size:11px; font-weight:bold; letter-spacing:1px;")
+        h.addWidget(port_lbl)
+
+        self._port_combo = QComboBox()
+        self._port_combo.setFixedWidth(110)
+        self._port_combo.setFixedHeight(28)
+        self._port_combo.setStyleSheet(
+            f"QComboBox {{ background:{BG_INPUT}; color:{C_TEXT}; border:1px solid {BORDER_LT};"
+            f"border-radius:4px; padding:2px 6px; font-family:'Consolas'; font-size:12px; }}"
+            f"QComboBox::drop-down {{ border:none; }}"
+            f"QComboBox QAbstractItemView {{ background:{BG_CARD}; color:{C_TEXT}; "
+            f"border:1px solid {BORDER_LT}; selection-background-color:{C_CYAN}; "
+            f"selection-color:{BG_MAIN}; }}"
+        )
+        self._refresh_ports()
+        h.addWidget(self._port_combo)
+
+        baud_lbl = QLabel("BAUD:")
+        baud_lbl.setStyleSheet(f"color:{C_DIM}; font-size:11px; font-weight:bold; letter-spacing:1px;")
+        h.addWidget(baud_lbl)
+
+        self._baud_combo = QComboBox()
+        self._baud_combo.setFixedWidth(90)
+        self._baud_combo.setFixedHeight(28)
+        self._baud_combo.setStyleSheet(self._port_combo.styleSheet())
+        for baud in ["115200", "9600", "57600", "230400", "460800"]:
+            self._baud_combo.addItem(baud)
+        h.addWidget(self._baud_combo)
+
+        # Scan button
+        scan_btn = QPushButton("SCAN")
+        scan_btn.setFixedSize(60, 28)
+        scan_btn.setStyleSheet(
+            f"QPushButton {{ background:{BG_INPUT}; color:{C_DIM}; border:1px solid {BORDER};"
+            f"border-radius:4px; font-size:11px; }}"
+            f"QPushButton:hover {{ color:{C_TEXT}; border-color:{C_CYAN}; }}"
+        )
+        scan_btn.clicked.connect(self._refresh_ports)
+        h.addWidget(scan_btn)
+
+        # Connect / Disconnect button
+        self._conn_btn = QPushButton("CONNECT")
+        self._conn_btn.setFixedSize(100, 28)
+        self._conn_btn.setStyleSheet(
+            f"QPushButton {{ background:#0a2a0a; color:{C_GREEN}; border:1px solid {C_GREEN};"
+            f"border-radius:4px; font-size:12px; font-weight:bold; }}"
+            f"QPushButton:hover {{ background:#143a14; }}"
+        )
+        self._conn_btn.clicked.connect(self._toggle_connect)
+        h.addWidget(self._conn_btn)
+
+        # Connection status LED + label
+        self._hw_led = LED(10)
+        self._hw_led.set(False, C_GREEN)
+        self._hw_status_lbl = QLabel("Not connected")
+        self._hw_status_lbl.setStyleSheet(f"color:{C_DIM}; font-size:11px;")
+        h.addWidget(self._hw_led)
+        h.addWidget(self._hw_status_lbl)
+
+        h.addStretch()
+
+        # Hint text
+        if not PYSERIAL_OK:
+            hint = QLabel("  pyserial not found – run: pip install pyserial")
+            hint.setStyleSheet(f"color:{C_RED}; font-size:11px;")
+            h.addWidget(hint)
+
+        return bar
+
+    # ── Connection bar helpers ────────────────────────────────────────────────
+
+    def _refresh_ports(self):
+        self._port_combo.clear()
+        ports = list_ports()
+        if ports:
+            for p in ports:
+                self._port_combo.addItem(p)
+        else:
+            self._port_combo.addItem("(none found)")
+
+    def _set_mode(self, mode: str):
+        self._mode = mode
+        self._apply_mode_style()
+        self._log_signal.emit(
+            f"Mode switched to  {mode}  "
+            + ("(software simulation)" if mode == "SIM" else "(real hardware via serial port)"),
+            "warn",
+        )
+
+    def _apply_mode_style(self):
+        active   = f"background:#0a2a3a; color:{C_CYAN}; border:2px solid {C_CYAN};"  \
+                   f"border-radius:4px; font-size:11px; font-weight:bold; padding:2px 10px;"
+        inactive = f"background:{BG_INPUT}; color:{C_DIM}; border:1px solid {BORDER};"  \
+                   f"border-radius:4px; font-size:11px; font-weight:bold; padding:2px 10px;"
+        self._btn_sim.setStyleSheet(
+            f"QPushButton {{ {active if self._mode == 'SIM' else inactive} }}"
+            f"QPushButton:hover {{ border-color:{C_CYAN}; color:{C_TEXT}; }}"
+        )
+        self._btn_hw.setStyleSheet(
+            f"QPushButton {{ {active if self._mode == 'HW' else inactive} }}"
+            f"QPushButton:hover {{ border-color:{C_CYAN}; color:{C_TEXT}; }}"
+        )
+
+    def _toggle_connect(self):
+        if self._bridge.connected:
+            self._bridge.disconnect()
+        else:
+            port = self._port_combo.currentText()
+            baud = int(self._baud_combo.currentText())
+            ok   = self._bridge.connect(port, baud)
+            if ok:
+                self._set_mode("HW")
+
+    def _on_hw_connect(self):
+        self._hw_led.set(True, C_GREEN)
+        self._hw_status_lbl.setText(
+            f"  {self._port_combo.currentText()}  "
+            f"{self._baud_combo.currentText()} baud  8N1"
+        )
+        self._hw_status_lbl.setStyleSheet(f"color:{C_GREEN}; font-size:11px; font-weight:bold;")
+        self._conn_btn.setText("DISCONNECT")
+        self._conn_btn.setStyleSheet(
+            f"QPushButton {{ background:#2a0a0a; color:{C_RED}; border:1px solid {C_RED};"
+            f"border-radius:4px; font-size:12px; font-weight:bold; }}"
+            f"QPushButton:hover {{ background:#3d1010; }}"
+        )
+        self._hw_snap = HardwareStateTracker()
+
+    def _on_hw_disconnect(self):
+        self._hw_led.set(False, C_GREEN)
+        self._hw_status_lbl.setText("Not connected")
+        self._hw_status_lbl.setStyleSheet(f"color:{C_DIM}; font-size:11px;")
+        self._conn_btn.setText("CONNECT")
+        self._conn_btn.setStyleSheet(
+            f"QPushButton {{ background:#0a2a0a; color:{C_GREEN}; border:1px solid {C_GREEN};"
+            f"border-radius:4px; font-size:12px; font-weight:bold; }}"
+            f"QPushButton:hover {{ background:#143a14; }}"
+        )
+
+    def _on_hw_packet(self, body: str):
+        """Called from serial read thread – ingest into tracker (thread safe)."""
+        self._hw_snap.ingest(body)
 
     def _build_body(self) -> QWidget:
         outer = QSplitter(Qt.Vertical)
@@ -950,10 +1176,12 @@ class MainWindow(QMainWindow):
         self._ui_timer.start(100)        # UI refresh every 100 ms
 
     def _tick(self):
-        self._spc.tick()
+        # Only tick the simulator in SIM mode (HW mode runs on the real MCU)
+        if self._mode == "SIM":
+            self._spc.tick()
 
     def _refresh(self):
-        snap  = self._spc.snapshot()
+        snap  = self._hw_snap.snapshot() if self._mode == "HW" else self._spc.snapshot()
         state = snap["state"]
 
         # Header badge
@@ -976,6 +1204,7 @@ class MainWindow(QMainWindow):
         d = snap["diag"]
         m, s = divmod(snap["uptime_s"], 60)
         self._sb.showMessage(
+            f"{'[SIM]' if self._mode == 'SIM' else '[HW ' + self._port_combo.currentText() + ']'}   "
             f"State: {state}    "
             f"RX: {d['packets_rx']}   TX: {d['packets_tx']}   "
             f"Errors: {d['checksum_errors']}    "
@@ -987,11 +1216,46 @@ class MainWindow(QMainWindow):
 
     def _on_command(self, cmd: str):
         if cmd.startswith("__PROX:"):
-            self._spc.set_prox(int(cmd.split(":")[1]))
+            # Proximity is only meaningful in SIM mode
+            if self._mode == "SIM":
+                self._spc.set_prox(int(cmd.split(":")[1]))
+            else:
+                self._log_signal.emit(
+                    "[INFO]  Proximity slider is only used in SIM mode.", "warn"
+                )
         elif cmd == "AUTO":
             threading.Thread(target=self._auto_sequence, daemon=True).start()
         else:
-            self._spc.receive_packet(cmd)
+            if self._mode == "SIM":
+                self._spc.receive_packet(cmd)
+            else:
+                # HW mode: send the real packet down the serial port
+                if self._bridge.connected:
+                    # Track FC_DATA locally so geofence panel still updates
+                    if "FC_DATA," in cmd:
+                        self._parse_fc_data_for_hw(cmd)
+                    self._bridge.send(cmd)
+                    self._hw_snap.tx_increment()
+                else:
+                    self._log_signal.emit(
+                        "[HW]  Not connected – click CONNECT first.", "error"
+                    )
+
+    def _parse_fc_data_for_hw(self, pkt: str):
+        """Extract FC_DATA values from packet so geofence panel shows them in HW mode."""
+        try:
+            body = pkt[1:pkt.index("*")]
+            fields = body.split(",")[1:]
+            kv = {}
+            for f in fields:
+                k, v = f.split("=")
+                kv[k] = int(v)
+            self._hw_snap.update_fc_data(
+                kv.get("timer", 0), kv.get("dist", 0),
+                kv.get("alt", 0),   kv.get("spd", 0),
+            )
+        except Exception:
+            pass
 
     def _auto_sequence(self):
         def xor(m):
@@ -1014,6 +1278,13 @@ class MainWindow(QMainWindow):
     @pyqtSlot(str, str)
     def _do_append_log(self, msg: str, level: str):
         self._log_panel.append(msg, level)
+
+    # ── Tutorial ──────────────────────────────────────────────────────────────
+
+    def _show_tutorial(self):
+        from tutorial import TutorialDialog
+        dlg = TutorialDialog(self)
+        dlg.exec_()
 
 
 # =============================================================================
